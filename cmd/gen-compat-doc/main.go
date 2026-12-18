@@ -8,7 +8,7 @@
 package main
 
 import (
-	"log"
+	"fmt"
 	"os"
 
 	soroauth "github.com/soroauth/soroauth-go"
@@ -17,6 +17,7 @@ import (
 func main() {
 	content := soroauth.GenerateCompatibilityDoc()
 	if err := os.WriteFile("docs/compatibility.md", []byte(content), 0o644); err != nil {
-		log.Fatalf("writing docs/compatibility.md: %v", err)
+		fmt.Fprintf(os.Stderr, "gen-compat-doc: writing docs/compatibility.md: %v\n", err)
+		os.Exit(1)
 	}
 }
