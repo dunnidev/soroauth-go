@@ -30,8 +30,8 @@ func protocolVersionsForMatrix() []int {
 		if v > 1 {
 			seen[v-1] = true // one before introduction: rejected
 		}
-		seen[v] = true     // introduction: accepted
-		seen[v+1] = true   // one after: still accepted
+		seen[v] = true   // introduction: accepted
+		seen[v+1] = true // one after: still accepted
 	}
 	out := make([]int, 0, len(seen))
 	for v := range seen {
