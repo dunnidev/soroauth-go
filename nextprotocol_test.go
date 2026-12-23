@@ -1,7 +1,6 @@
 package soroauth
 
 import (
-	"errors"
 	"testing"
 )
 
@@ -16,7 +15,7 @@ func TestEnableNextProtocolRequiresOptIn(t *testing.T) {
 	// when there is no future protocol version in scope.
 	if nextProtocolVersion == 0 {
 		_, err := EnableNextProtocol()
-		if !errors.Is(err, ErrNoNextProtocol) {
+		if !sentinelIs(err, ErrNoNextProtocol) {
 			t.Errorf("EnableNextProtocol() = %v, want ErrNoNextProtocol", err)
 		}
 	}

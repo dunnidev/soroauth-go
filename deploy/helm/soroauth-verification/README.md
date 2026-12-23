@@ -35,23 +35,23 @@ Pin `image.digest` in production rather than accepting `latest`.
 
 ## Values
 
-| Value                            | Default                                            | Meaning                                                           |
-| -------------------------------- | -------------------------------------------------- | ----------------------------------------------------------------- |
-| `auth.existingSecret`            | `""` (required)                                    | Secret carrying the bearer token.                                 |
-| `auth.secretKey`                 | `auth-token`                                       | Key inside that Secret.                                           |
-| `service.port`                   | `8080`                                             | API port.                                                         |
-| `metrics.enabled`                | `true`                                             | Start the separate metrics listener and Service.                  |
-| `metrics.port`                   | `9090`                                             | Metrics port.                                                     |
-| `metrics.serviceMonitor.enabled` | `false`                                            | Render a Prometheus Operator `ServiceMonitor`. Requires its CRDs. |
-| `config.maxBodyBytes`            | `1048576`                                          | Request body cap.                                                 |
-| `config.maxConcurrentRequests`   | `64`                                               | In-flight request cap; excess gets `503`.                         |
-| `config.rateLimitPerSecond`      | `50`                                               | Sustained per-caller rate; excess gets `429` with `Retry-After`.  |
-| `config.rateLimitBurst`          | `100`                                              | Per-caller bucket depth.                                          |
-| `probes.*`                       | see `values.yaml`                                  | Readiness, liveness, and startup probes against `/healthz`.       |
-| `resources`                      | 100m/128Mi requests                                | Requests and limits.                                              |
-| `podDisruptionBudget.enabled`    | `true`                                             | Keep one replica available during drains.                         |
-| `autoscaling.enabled`            | `false`                                            | CPU-based HPA.                                                    |
-| `securityContext`                | non-root, read-only root, all capabilities dropped | Container hardening.                                              |
+| Value                            | Default                                            | Meaning                                                               |
+| -------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------- |
+| `auth.existingSecret`            | `""` (required)                                    | Secret carrying the bearer token.                                     |
+| `auth.secretKey`                 | `auth-token`                                       | Key inside that Secret.                                               |
+| `service.port`                   | `8080`                                             | API port.                                                             |
+| `metrics.enabled`                | `true`                                             | Start the separate metrics listener and Service.                      |
+| `metrics.port`                   | `9090`                                             | Metrics port.                                                         |
+| `metrics.serviceMonitor.enabled` | `false`                                            | Render a Prometheus Operator `ServiceMonitor`. Requires its CRDs.     |
+| `config.maxBodyBytes`            | `1048576`                                          | Request body cap.                                                     |
+| `config.maxConcurrentRequests`   | `64`                                               | In-flight request cap; excess gets `503`.                             |
+| `config.rateLimitPerSecond`      | `50`                                               | Sustained per-caller rate; excess gets `429` with `Retry-After`.      |
+| `config.rateLimitBurst`          | `100`                                              | Per-caller bucket depth.                                              |
+| `probes.*`                       | see `values.yaml`                                  | Readiness against `/readyz`; liveness and startup against `/healthz`. |
+| `resources`                      | 100m/128Mi requests                                | Requests and limits.                                                  |
+| `podDisruptionBudget.enabled`    | `true`                                             | Keep one replica available during drains.                             |
+| `autoscaling.enabled`            | `false`                                            | CPU-based HPA.                                                        |
+| `securityContext`                | non-root, read-only root, all capabilities dropped | Container hardening.                                                  |
 
 The `config` values map directly to the environment variables in
 [`docs/verification-service.md`](../../../docs/verification-service.md); that
@@ -69,7 +69,7 @@ kubectl apply --dry-run=client -f /tmp/soroauth.yaml
 The second command without `--set auth.existingSecret=...` must fail; that
 refusal is checked in CI.
 
-The smoke test in
-[`.github/workflows/ci-deploy.yml`](../../../.github/workflows/ci-deploy.yml)
-builds the image, installs this chart into a kind cluster, calls `/healthz`, and
-sends one real `/verify` request from a golden vector.
+The `deploy-smoke` job in
+[`.github/workflows/ci.yml`](../../../.github/workflows/ci.yml) builds the
+image, installs this chart into a kind cluster, calls `/healthz`, and sends one
+real `/verify` request from a golden vector.

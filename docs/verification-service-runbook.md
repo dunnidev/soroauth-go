@@ -22,6 +22,21 @@ protection because an attacker can submit expensive or malformed input.
 | `RATE_LIMIT_PER_SECOND`   | `50`             | Sustained per-caller rate; excess requests receive 429 with `Retry-After`.   |
 | `RATE_LIMIT_BURST`        | `100`            | Per-caller burst depth; must be at least `RATE_LIMIT_PER_SECOND`.            |
 
+`BODY_READ_TIMEOUT` (`2s`), `MAX_HEADER_BYTES` (`16384`) and
+`READY_CHECK_INTERVAL` (`10s`) are described in
+[limits against hostile clients](verification-service.md#limits-against-hostile-clients).
+
+## Probes
+
+- **Liveness**, `GET /healthz`: the process is up and answering HTTP. A failure
+  means restart it.
+- **Readiness**, `GET /readyz`: the instance has verified the committed vector
+  `legacy_single_testnet` through the same decode and verification calls
+  `/verify` uses. A failure returns 503 and means stop routing to it; the reason
+  is in the log. The result is reused for `READY_CHECK_INTERVAL` (default
+  `10s`), so probing costs nothing between refreshes. It does not test
+  authentication, the audit log or the concurrency limit.
+
 Health is `GET /healthz`; metrics are exposed on the metrics listener. The API
 contract and response shapes are in `server/openapi.yaml`. Startup refuses a
 public bind without authentication, which is an intentional fail-closed rule.
@@ -36,9 +51,17 @@ responses from the concurrency limit, a sustained 429 rate (a caller is being
 shed), and a sharp increase in request latency.
 `soroauth_http_limit_rejections_total` splits sheds by `rate`, `concurrency` and
 `body`. Scrape the metrics listener from a trusted monitoring network only.
-Useful dimensions include route, HTTP status, verdict, refusal reason, and
-signer/verification duration. Do not use request bodies, bearer tokens, or full
-entries as metric labels.
+Scrape `GET /metrics` on `METRICS_ADDR` (default `127.0.0.1:9090`), which is
+separate from the API listener. `soroauth_verify_verdicts_total` counts each
+credential-node verdict by `credential_type` and `verdict`; its closed verdict
+set includes `verified`, `unsigned`, `invalid`, and `cannot_check`.
+
+Treat `cannot_check` as its own signal, not as a service failure or a pass. It
+means the verifier cannot determine whether a custom-account credential is valid
+offline; an increase usually points to a change in caller entry types. For
+example, `sum by (verdict) (rate(soroauth_verify_verdicts_total[5m]))` shows the
+per-verdict rate. The service does not put an address or entry content in metric
+labels. Do not add request bodies, bearer tokens, or full entries as labels.
 
 ## If the service is wedged
 
@@ -74,9 +97,9 @@ at a trusted edge. If the API is exposed directly, set `AUTH_TOKEN` and protect
 the secret with the deployment platform's secret store. The reference deployment
 is the Helm chart in `deploy/helm/soroauth-verification/` (or the plain
 manifests in `deploy/kubernetes/`); it runs the server from the published image,
-points readiness and liveness at `/healthz`, and refuses to render without an
-existing token Secret. The service limits body size, timeouts, and concurrency,
-but it does not provide DDoS protection or replace network policy.
+points readiness at `/readyz` and liveness at `/healthz`, and refuses to render
+without an existing token Secret. The service limits body size, timeouts, and
+concurrency, but it does not provide DDoS protection or replace network policy.
 
 Requests are untrusted and may be malformed; responses are advisory checks of
 the supplied entry, not proof that a transaction will succeed on a particular

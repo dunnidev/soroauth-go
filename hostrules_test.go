@@ -40,6 +40,24 @@ func delegateChain(t *testing.T, depth int, signature func(level int) xdr.ScVal)
 
 func voidSignature(int) xdr.ScVal { return voidVal() }
 
+// deepSubInvocation builds a chain of sub-invocations depth levels deep.
+func deepSubInvocation(depth int) xdr.SorobanAuthorizedInvocation {
+	contractId := xdr.ContractId(xdr.Hash{7})
+	inv := xdr.SorobanAuthorizedInvocation{
+		Function: xdr.SorobanAuthorizedFunction{
+			Type: xdr.SorobanAuthorizedFunctionTypeSorobanAuthorizedFunctionTypeContractFn,
+			ContractFn: &xdr.InvokeContractArgs{
+				ContractAddress: xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract, ContractId: &contractId},
+				FunctionName:    "f",
+			},
+		},
+	}
+	if depth > 1 {
+		inv.SubInvocations = []xdr.SorobanAuthorizedInvocation{deepSubInvocation(depth - 1)}
+	}
+	return inv
+}
+
 // accountSigWithKeys builds a classic account signature vector whose maps
 // carry the given public keys in the given order.
 func accountSigWithKeys(keys ...[]byte) xdr.ScVal {
@@ -95,6 +113,27 @@ type ruleViolationCase struct {
 
 func ruleViolationCases() []ruleViolationCase {
 	return []ruleViolationCase{
+		{
+			// The depth gate this branch adds has no violation case, which
+			// TestEveryOfflineRuleHasAViolationTest refuses: a rule nobody can
+			// produce a violation for is a rule nobody has shown works.
+			name: "sub-invocation tree deeper than the host's budget",
+			rule: RuleInvocationDepth,
+			entry: func(t *testing.T) xdr.SorobanAuthorizationEntry {
+				entry := entryForArm(t, xdr.SorobanCredentialsTypeSorobanCredentialsAddressV2, 42)
+				// Build one chain MaxDecodeDepth+2 levels deep. The limit is
+				// inclusive, so the tree has to pass it rather than reach it.
+				deepest := entry.RootInvocation
+				deepest.SubInvocations = nil
+				for i := 0; i < MaxDecodeDepth+2; i++ {
+					parent := entry.RootInvocation
+					parent.SubInvocations = []xdr.SorobanAuthorizedInvocation{deepest}
+					deepest = parent
+				}
+				entry.RootInvocation = deepest
+				return entry
+			},
+		},
 		{
 			name: "delegates out of order",
 			rule: RuleDelegateOrder,
@@ -293,6 +332,16 @@ func ruleViolationCases() []ruleViolationCase {
 			},
 		},
 		{
+			name: "sub-invocation tree deeper than MaxDecodeDepth",
+			rule: RuleInvocationDepth,
+			entry: func(t *testing.T) xdr.SorobanAuthorizationEntry {
+				e := withArgs(t)
+				e.RootInvocation = deepSubInvocation(MaxDecodeDepth + 1)
+				return e
+			},
+			also: []error{ErrDecodeLimit},
+		},
+		{
 			name: "create-contract with the Stellar Asset executable",
 			rule: RuleCreateContractAuth,
 			entry: func(t *testing.T) xdr.SorobanAuthorizationEntry {
@@ -331,7 +380,7 @@ func TestValidateEntryReportsEachRuleViolation(t *testing.T) {
 			}
 
 			err = ValidateEntry(entry)
-			if !errors.Is(err, ErrHostRuleViolation) {
+			if !sentinelIs(err, ErrHostRuleViolation) {
 				t.Fatalf("ValidateEntry error %v does not match ErrHostRuleViolation", err)
 			}
 			var ruleErr *HostRuleError
@@ -345,12 +394,12 @@ func TestValidateEntryReportsEachRuleViolation(t *testing.T) {
 				t.Error("the violation carries no path")
 			}
 			for _, sentinel := range tc.also {
-				if !errors.Is(err, sentinel) {
+				if !sentinelIs(err, sentinel) {
 					t.Errorf("error %v does not also match %v", err, sentinel)
 				}
 			}
 			for _, sentinel := range tc.notAlso {
-				if errors.Is(err, sentinel) {
+				if sentinelIs(err, sentinel) {
 					t.Errorf("error %v unexpectedly matches %v", err, sentinel)
 				}
 			}
@@ -504,7 +553,7 @@ func TestMaxDelegateDepthIsOnePolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecodeAuthorizationEntry(over); !errors.Is(err, ErrDecodeLimit) {
+		if _, err := DecodeAuthorizationEntry(over); !sentinelIs(err, ErrDecodeLimit) {
 			t.Errorf("a signed chain of MaxDelegateDepth+1 decodes (err %v); MaxDelegateDepth is below "+
 				"the decode bound and should be raised to it", err)
 		}
@@ -520,7 +569,7 @@ func TestMaxDelegateDepthIsOnePolicy(t *testing.T) {
 		if err := ValidateEntry(signedChain(MaxDelegateDepth)); err != nil {
 			t.Errorf("ValidateEntry refused a signed chain of MaxDelegateDepth: %v", err)
 		}
-		if err := ValidateEntry(signedChain(MaxDelegateDepth + 1)); !errors.Is(err, ErrDelegateDepthLimit) {
+		if err := ValidateEntry(signedChain(MaxDelegateDepth + 1)); !sentinelIs(err, ErrDelegateDepthLimit) {
 			t.Errorf("ValidateEntry error for MaxDelegateDepth+1 = %v, want ErrDelegateDepthLimit", err)
 		}
 	})
@@ -540,7 +589,7 @@ func TestMaxDelegateDepthIsOnePolicy(t *testing.T) {
 			t.Errorf("WithDelegates refused MaxDelegateDepth: %v", err)
 		}
 		_, err := WithDelegates(base, testValidUntilLedger, chainDelegates(MaxDelegateDepth+1), nil)
-		if !errors.Is(err, ErrDelegateDepthLimit) || !errors.Is(err, ErrHostRuleViolation) {
+		if !sentinelIs(err, ErrDelegateDepthLimit) || !sentinelIs(err, ErrHostRuleViolation) {
 			t.Errorf("WithDelegates error for MaxDelegateDepth+1 = %v, want ErrDelegateDepthLimit", err)
 		}
 	})
@@ -605,7 +654,7 @@ func TestAuthorizeEntryRefusesBeforeSigning(t *testing.T) {
 
 			got, err := AuthorizeEntry(context.Background(), entry, signer, testValidUntilLedger,
 				network.TestNetworkPassphrase, AllowResign())
-			if !errors.Is(err, ErrHostRuleViolation) {
+			if !sentinelIs(err, ErrHostRuleViolation) {
 				t.Fatalf("AuthorizeEntry error = %v, want ErrHostRuleViolation", err)
 			}
 			if signer.calls.Load() != 0 {
@@ -700,7 +749,7 @@ func TestStreamingSignValidatesBeforeTheVisitor(t *testing.T) {
 		return voidVal(), nil
 	}
 	_, err := StreamingSign(context.Background(), entry, visitor, testValidUntilLedger, network.TestNetworkPassphrase)
-	if !errors.Is(err, ErrDelegateDepthLimit) {
+	if !sentinelIs(err, ErrDelegateDepthLimit) {
 		t.Errorf("StreamingSign error = %v, want ErrDelegateDepthLimit", err)
 	}
 	if calls.Load() != 0 {

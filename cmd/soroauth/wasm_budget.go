@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,12 +17,12 @@ import (
 //
 // This is a ceiling set above a measured size, not an aspiration. The 3 MiB it
 // replaced could never have passed, and neither could the 5 MiB the flag
-// defaulted to separately:
+// defaulted to separately, and 7 MiB was outgrown by go1.26.3:
 //
 //	$ ./wasm/build.sh && ls -l wasm/dist/soroauth.wasm
-//	6211959 wasm/dist/soroauth.wasm
+//	7562796 wasm/dist/soroauth.wasm
 //
-// measured 2026-09-26 with go1.25.4 on darwin/arm64. 7 MiB leaves 1128073 bytes
+// measured 2026-12-22 with go1.26.3 on linux/amd64. 8 MiB leaves 825812 bytes
 // of headroom, which is room for the toolchain to grow the binary a little
 // between releases without a red build that says nothing about the change that
 // triggered it.
@@ -30,7 +31,7 @@ import (
 // without a fresh measurement named in the commit body. Go WASM binaries are
 // large mostly because of the runtime, so a real reduction means changing what
 // the core links, not tightening this number.
-const WASMBudget = 7 * 1024 * 1024 // 7 MiB
+const WASMBudget = 8 * 1024 * 1024 // 8 MiB
 
 // WASIBudget is the default maximum size, in bytes, for the wasip1 signing
 // core. It is a separate ceiling from WASMBudget because the WASI runtime is
@@ -66,22 +67,34 @@ type WASMBudgetResult struct {
 	// Delta is Size minus PreviousSize, omitted when no previous size was
 	// given. Negative means the artifact shrank.
 	Delta int64 `json:"delta,omitempty"`
+	// Exports attributes the code to the operations the core offers. It is
+	// diagnostic: the total is the gate. Omitted when the file is not a wasm
+	// module or cannot be analysed.
+	Exports []WASMExportSize `json:"exports,omitempty"`
+	// Growth names the export responsible for growth since --baseline.
+	Growth string `json:"growth,omitempty"`
 }
 
 const wasmBudgetUsage = `soroauth wasm-budget — measure the wasm core against a size ceiling.
 
 usage:
   soroauth wasm-budget [--target browser|wasi] [--out <path>] [--budget <bytes>] \
-                       [--prev-size <bytes>] [--build-cmd <command>] [--json]
+                       [--prev-size <bytes>] [--baseline <report.json>]
+                       [--build-cmd <command>] [--json]
 
 Measures the file at --out and exits non-zero if it is larger than --budget.
 --target selects the defaults: browser measures wasm/dist/soroauth.wasm against
-7 MiB (7340032 bytes), wasi measures wasm/dist/soroauth.wasi.wasm against
+8 MiB (8388608 bytes), wasi measures wasm/dist/soroauth.wasi.wasm against
 10 MiB (10485760 bytes). --out and --budget override either. A binary exactly at
 the budget passes, and only one strictly larger fails.
 
 With --prev-size, reports the delta against a previous release's size, so a
 build that grows can be seen growing rather than only when it crosses the line.
+
+The report also breaks the code down per export: the bytes of every function
+each export's handler reaches through direct calls, and the bytes only it
+reaches. The breakdown is diagnostic; only the total is gated. --baseline takes
+an earlier --json report and names the export responsible for any growth.
 
 --build-cmd runs a command first, for a caller that wants measuring and building
 in one step:
@@ -89,7 +102,8 @@ in one step:
   soroauth wasm-budget --build-cmd ./wasm/build.sh --out wasm/dist/soroauth.wasm
 
 Prints the result to stdout, as text or, with --json, as a JSON object with
-fields "size", "budget", "exceeded", "previous_size" and "delta". On the
+fields "size", "budget", "exceeded", "previous_size", "delta", "exports" and
+"growth". On the
 over-budget path stdout still carries only the result: the diagnostic goes to
 stderr, so a script can read stdout without filtering it.
 
@@ -120,6 +134,7 @@ func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 	wasmOut := fs.String("out", "wasm/dist/soroauth.wasm", "path to the wasm artifact to measure")
 	budgetBytes := fs.Int64("budget", WASMBudget, "maximum allowed size in bytes")
 	prevSize := fs.Int64("prev-size", 0, "previous release's size, for a delta")
+	baselinePath := fs.String("baseline", "", "an earlier --json report, to attribute growth per export")
 	buildCmd := fs.String("build-cmd", "", "command to build the artifact before measuring")
 
 	if err := fs.Parse(args); err != nil {
@@ -189,10 +204,39 @@ func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 		result.Delta = fi.Size() - *prevSize
 	}
 
+	data, err := os.ReadFile(*wasmOut)
+	if err != nil {
+		return writeJSONError(stdout, *jsonOutput,
+			withField("--out", newErrorf(ExitGeneralError, "wasm budget: reading %s: %w", *wasmOut, err)))
+	}
+	result.Exports, err = wasmExportSizes(data, *target)
+	if err != nil && !errors.Is(err, errNotWASM) {
+		// The breakdown is diagnostic, so losing it must not fail the gate.
+		fmt.Fprintf(stderr, "wasm budget: no per-export breakdown: %v\n", err)
+	}
+	if *baselinePath != "" {
+		var baseline WASMBudgetResult
+		raw, err := os.ReadFile(*baselinePath)
+		if err == nil {
+			err = json.Unmarshal(raw, &baseline)
+		}
+		if err != nil {
+			return writeJSONError(stdout, *jsonOutput,
+				withField("--baseline", newErrorf(ExitGeneralError, "wasm budget: reading the baseline: %w", err)))
+		}
+		if len(result.Exports) > 0 && len(baseline.Exports) > 0 {
+			result.Growth = diffWASMExports(result.Exports, baseline.Exports)
+		}
+	}
+	culprit := ""
+	if result.Growth != "" {
+		culprit = "; " + result.Growth
+	}
+
 	if result.Exceeded && *jsonOutput {
 		return writeJSONError(stdout, true, withField("--budget", newErrorf(ExitGeneralError,
-			"wasm budget: %s is %d bytes, over the %d byte budget by %d",
-			*wasmOut, result.Size, result.Budget, result.Size-result.Budget)))
+			"wasm budget: %s is %d bytes, over the %d byte budget by %d%s",
+			*wasmOut, result.Size, result.Budget, result.Size-result.Budget, culprit)))
 	}
 
 	if *jsonOutput {
@@ -207,6 +251,16 @@ func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 		if result.PreviousSize > 0 {
 			fmt.Fprintf(stdout, "previous: %d bytes\ndelta: %+d bytes\n", result.PreviousSize, result.Delta)
 		}
+		for _, e := range result.Exports {
+			fmt.Fprintf(stdout, "export %s: %d bytes reachable, %d exclusive", e.Name, e.ReachableBytes, e.ExclusiveBytes)
+			if result.Growth != "" {
+				fmt.Fprintf(stdout, " (%+d, %+d)", e.ReachableDelta, e.ExclusiveDelta)
+			}
+			fmt.Fprintln(stdout)
+		}
+		if result.Growth != "" {
+			fmt.Fprintf(stdout, "growth: %s\n", result.Growth)
+		}
 		if result.Exceeded {
 			fmt.Fprintln(stdout, "exceeded: true")
 		} else {
@@ -215,8 +269,8 @@ func runWASMBudget(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if result.Exceeded {
-		return newErrorf(ExitGeneralError, "wasm budget: %s is %d bytes, over the %d byte budget by %d",
-			*wasmOut, result.Size, result.Budget, result.Size-result.Budget)
+		return newErrorf(ExitGeneralError, "wasm budget: %s is %d bytes, over the %d byte budget by %d%s",
+			*wasmOut, result.Size, result.Budget, result.Size-result.Budget, culprit)
 	}
 	return nil
 }

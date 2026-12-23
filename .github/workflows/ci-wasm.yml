@@ -1,18 +1,36 @@
 # WebAssembly signing core and the TypeScript wrapper.
 #
+# Classified advisory: this job does not gate pull requests. It needs a full
+# js/wasm and wasip1 build plus Node and the npm wrapper dependencies, so it
+# runs only for path-filtered changes on pull requests, on push to main and on
+# demand. A wasm byte-parity failure is still a release blocker: release.yml
+# rebuilds and digests the wasm artifacts.
+#
 # Runs when the wasm build or the library core it compiles changes.
 name: ci / wasm
 
 on:
-  # Advisory checks do not run on pull requests. Only the two jobs the
-  # branch ruleset requires do, so a contributor sees two checks and not a
-  # wall of them. These run when the change reaches main, and can be run
+  # Advisory and path-filtered: it runs on a pull request only when the wasm
+  # build or the library core changes, so unrelated pull requests do not get
+  # this check row. It also runs when the change reaches main, and can be run
   # by hand from the Actions tab at any time.
+  pull_request:
+    paths:
+      - 'wasm/**'
+      - '*.go'
+      - 'cmd/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'internal/**'
+      - '.github/workflows/ci-wasm.yml'
   push:
     branches: [main]
     paths:
       - 'wasm/**'
+      - 'integrations/browser-extension/**'
+      - 'examples/browser-passkey/**'
       - '*.go'
+      - 'cmd/**'
       - 'go.mod'
       - 'go.sum'
       - 'internal/**'
@@ -41,7 +59,9 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: wasm/ts/package-lock.json
+          cache-dependency-path: |
+            wasm/ts/package-lock.json
+            integrations/browser-extension/package-lock.json
       - name: record tool versions
         run: bash .github/scripts/record-tool-versions.sh go . node wasm/ts/package-lock.json
       # The core builds only for js/wasm, so `go build ./...` on the host skips
@@ -57,12 +77,12 @@ jobs:
       - name: wasm size budget
         run: |
           go build -o bin/soroauth ./cmd/soroauth
-          ./bin/soroauth wasm-budget --target browser --json
+          ./bin/soroauth wasm-budget --target browser --baseline wasm/size-baseline.browser.json --json
       # The WASI artifact is a separate program with a separate ceiling; it is
       # measured in the same job, right after the build that produced it, so the
       # two targets cannot drift apart in CI.
       - name: wasi size budget
-        run: ./bin/soroauth wasm-budget --target wasi --json
+        run: ./bin/soroauth wasm-budget --target wasi --baseline wasm/size-baseline.wasi.json --json
       # Replays the golden vectors, the differential fuzzing corpus (and its
       # frozen regressions), and the fuzz seed corpus through the module. The
       # harness prints the case counts and the elapsed time and fails if the run
@@ -78,7 +98,15 @@ jobs:
         working-directory: wasm/ts
         run: |
           npm ci
+          npm run check:types
           npm run typecheck
+          npm test
+      # Installs from the committed lockfile, then runs the extension's tests
+      # against the wasm core and wrapper built above.
+      - name: browser extension tests
+        working-directory: integrations/browser-extension
+        run: |
+          npm ci
           npm test
       - name: e2e wasm integration exercise
         run: |

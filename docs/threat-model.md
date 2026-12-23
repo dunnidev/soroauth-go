@@ -1,44 +1,48 @@
 # Threat model
 
-**Status:** unaudited. No third party has reviewed this code. It is proven
-byte-for-byte against `@stellar/stellar-sdk@17.1.0` by golden vectors, and
-proven against a live host by the testnet scenarios in `e2e/RESULTS.md` — but
-agreeing with a reference implementation and being accepted by a host are not
-the same thing as having been audited. See [parity.md](parity.md) for what each
-suite covers and what none of them rule out.
+This page describes the trust boundaries around soroauth and points to the
+per-signer custody table instead of repeating it.
 
-## Trust boundaries
+## Assets
 
-This library sits between the caller and the Soroban host. The following trust
-boundaries enumerate what the library assumes, what it checks, and what it
-cannot check. Each claim cites the code that enforces the check.
+- Private signing keys or shares used to authorize a Soroban entry.
+- The exact bytes a signer approves: the `HashIdPreimage` and its 32-byte
+  `SHA-256` payload.
+- The signed `SorobanAuthorizationEntry` and the transaction that carries it.
 
-### 1. Caller
+## Components and trust boundaries
 
-**What the library assumes:**
+- **The calling process** assembles or receives an entry, asks a `Signer` to
+  sign the payload, and writes the returned `ScVal` into the credential nodes. A
+  compromised process can change the entry, the payload presented to the signer,
+  or the signed result before submission.
+- **The signer** produces the signature `ScVal`. Some shipped signers hold key
+  material in this process; others delegate custody to a hardware device, KMS,
+  Vault, authenticator, or remote service. The exact custody, what the library
+  and backend see, and what an attacker gains for every shipped signer are in
+  [the trust-boundaries table in signers.md](signers.md#trust-boundaries).
+- **The Stellar network and RPC** validate the entry and consume its nonce. The
+  library does not contact RPC itself; the caller chooses the RPC endpoint and
+  the two-pass simulation flow.
+- **Custom account contracts** define their own `__check_auth` and signature
+  shape. A signature shape that the library cannot verify offline is not a
+  verified signature.
 
-- The caller has derived valid credentials (nonce, expiration, invocation tree)
-- The caller will not mutate the returned entry except through the provided
-  `AuthorizeEntry` / `AuthorizeAll` API
-- The caller will pass a non-empty network passphrase when building preimages
+## What the library can and cannot enforce
 
-**What the library checks:**
+`soroauth` enforces deterministic encoding, entry immutability, address
+targeting, expiration matching, delegate ordering, and local verification for
+the signers that know their shape. It cannot verify a custom account's
+signature, cannot see a remote backend's key custody, cannot check account
+signer weights or thresholds, and cannot guarantee that a signer's operator has
+protected its credentials. Those checks belong to the caller, the contract, and
+the signer operator.
 
-- `AuthorizeEntry` validates that `validUntilLedger != 0` (returns
-  `ErrInvalidExpiration` otherwise) — `authorize.go:78`
-- `AuthorizeEntry` validates that the target address matches the signer's
-  address or the `ForAddress` option (returns `ErrNoMatchingCredentialNode`
-  otherwise) — `authorize.go:92`
-- `AuthorizeEntry` rejects already-signed nodes unless `AllowResign()` is
-  passed, preventing silent invalidation of delegate signatures —
-  `authorize.go:104`
-- `AuthorizeAll` returns a `nil` slice on any error, never a partial result —
-  `batch.go:55`
-- `AuthorizeAll` requires every address-arm entry to have a signer whose
-  `Address()` matches its top-level address, otherwise returns
-  `ErrMissingSigner` — `batch.go:42`
+The per-signer table is the single source of truth for which signer holds what,
+and `signer_boundaries_test.go` fails CI when a new `Signer` implementation is
+added without a row in that table.
 
-**What it cannot check:**
+## Status
 
 - Whether the caller's invocation tree is semantically valid for the target
   contract — the library only structurally walks the XDR
@@ -215,6 +219,94 @@ cannot check. Each claim cites the code that enforces the check.
   `max_live_until_ledger` are also rejected by the network; the library does not
   cap
 
+## Non-goals
+
+These are attacks and failures this library does not protect against. Each says
+why it is out of scope and what you have to do instead.
+
+### A compromised or coerced signer
+
+**Why out of scope:** a signature made with a stolen key, by a malicious
+`Signer` implementation, or by a user tricked into approving, is a valid
+signature. The library signs the payload it is given and cannot tell intent from
+theft. `SignerFunc` output is not checked at all.
+
+**What mitigates it instead:** keep keys in a KMS, HSM or hardware wallet, use
+multisig or an account contract with a threshold and spending limits, use short
+expirations, and follow [key_compromise.md](key_compromise.md). Show the user
+what they are signing (`Inspect`, the risk analyzer) before asking.
+
+### Verifying a contract signature offline
+
+**Why out of scope:** for a `C…` address, what counts as a valid signature is
+whatever that contract's `__check_auth` accepts, evaluated by the host against
+ledger state. There is no key or format to check offline, so `VerifyEntry`
+reports such a node as `cannot_check`. See
+[verification-limits.md](verification-limits.md).
+
+**What mitigates it instead:** run an enforcing simulation, which executes
+`__check_auth`, and treat only an accepted transaction as proof. Never treat
+`cannot_check` as `verified`.
+
+### Knowing the network's expiration cap
+
+**Why out of scope:** the host rejects a `signatureExpirationLedger` above
+`max_live_until_ledger`, which follows from the network's maximum entry TTL
+setting and the current ledger. Both live on the network and validators can
+change the setting; offline code cannot know either. The library stores the
+`validUntilLedger` you give it and does not cap it.
+
+**What mitigates it instead:** read the latest ledger from your RPC, choose a
+short window with `ExpirationAfter`, and run the enforcing simulation before
+submitting. If you need the limit itself, read the state archival config setting
+from the network.
+
+### Nonce replay and consumption state
+
+**Why out of scope:** the host records consumed nonces in ledger entries. The
+library cannot know whether a nonce has been used, and signing the same entry
+twice is not detected across processes.
+
+**What mitigates it instead:** the host refuses a reused nonce. Take a fresh
+entry from simulation for every new transaction and keep expirations short.
+
+### What the invocation does
+
+**Why out of scope:** a signature covers the invocation tree exactly, but the
+library does not interpret contract code. It cannot tell a transfer you meant
+from one an attacker built. The risk analyzer is heuristic; see
+[analyzer-heuristics.md](analyzer-heuristics.md).
+
+**What mitigates it instead:** build the invocation yourself or compare the
+recorded tree with what you intended (contract, function, arguments and every
+sub-invocation) before signing.
+
+### A dishonest RPC endpoint or a wrong network passphrase
+
+**Why out of scope:** the library performs no network trust decision. It signs
+the entry and passphrase you pass in.
+
+**What mitigates it instead:** use an RPC endpoint you trust, set the passphrase
+from your own configuration rather than from the endpoint's reply, and check the
+entry as described above.
+
+### Whether an account's policy is satisfied
+
+**Why out of scope:** delegate thresholds, session windows and spending limits
+are contract logic. A fully signed tree can still be refused, and a partly
+signed one accepted.
+
+**What mitigates it instead:** know the account contract you sign for and
+confirm with an enforcing simulation.
+
+### Secrets held in process memory
+
+**Why out of scope:** Go's runtime can copy memory, and the library cannot
+guarantee that key material is erased. See [memory-audit.md](memory-audit.md).
+
+**What mitigates it instead:** use a remote or hardware signer so the key never
+enters your process.
+
 ## Summary
 
 | Boundary     | Library assumes                                         | Library checks                                                                                               | Library cannot check                                                           |
@@ -232,3 +324,6 @@ payload hash — is strong evidence but not an audit. Neither golden vectors nor
 e2e testnet acceptance rules out a class of bug shared by both implementations
 or a host configuration that diverges from the library's expectations. Judge
 accordingly before signing anything valuable.
+
+The library is `v0.1.0` and unaudited. These boundaries describe how the code is
+intended to work; they are not a security audit.

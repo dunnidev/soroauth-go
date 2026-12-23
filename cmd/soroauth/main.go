@@ -80,6 +80,7 @@ commands:
   delegates      wrap an entry in a delegated-signer credential
   inspect        print an entry's structure as JSON
   verify         check an entry's signatures without submitting it
+  bundle         make and check an offline review bundle
   diff           compare two entries and report what changed
   tree           render an entry's delegate tree as ASCII, DOT, or JSON
   tui            interactive TUI for inspecting and signing an entry
@@ -223,6 +224,7 @@ var cliSubcommands = map[string]cliSubcommand{
 	"inspect":   runInspect,
 	"diff":      runDiff,
 	"verify":    runVerify,
+	"bundle":    runBundle,
 	"tree": func(args []string, stdout, stderr io.Writer, getenv func(string) string, _ io.Reader) error {
 		return runTree(args, stdout, stderr, getenv)
 	},
@@ -441,11 +443,15 @@ func decodeEntryOrEnvelopeFrom(value string, stdin io.Reader) (decodedInput, err
 		return decodedInput{}, newErrorf(ExitUsageError, "%w", err)
 	}
 
-	var envelope xdr.TransactionEnvelope
-	envelopeErr := xdr.SafeUnmarshalBase64(val, &envelope)
+	// Both candidate decodes go through this package's bounded decoders
+	// (decode.go), not the SDK's raw xdr.SafeUnmarshalBase64: that call
+	// overwrites its own MaxInputLen from the input it is given and defaults
+	// to a decode depth of 1500, so an oversized or pathologically nested
+	// --entry would otherwise be fully decoded before anything here could
+	// refuse it.
+	envelope, envelopeErr := soroauth.DecodeTransactionEnvelope(val)
 
-	var entry xdr.SorobanAuthorizationEntry
-	entryErr := xdr.SafeUnmarshalBase64(val, &entry)
+	entry, entryErr := soroauth.DecodeAuthorizationEntry(val)
 
 	// An envelope only wins when it decodes and carries an invokeHostFunction
 	// operation. A blob that decodes as an envelope but has nothing to

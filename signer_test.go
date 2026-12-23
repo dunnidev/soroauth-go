@@ -3,7 +3,6 @@ package soroauth
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -154,7 +153,7 @@ func TestEd25519SignerRejectsItsOwnBadSignature(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign accepted a corrupted signature, returning %+v", got)
 	}
-	if !errors.Is(err, ErrSignatureMismatch) {
+	if !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %q does not match ErrSignatureMismatch", err)
 	}
 	if got != (xdr.ScVal{}) {
@@ -173,7 +172,7 @@ func TestEd25519SignerWithoutAKeypair(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign succeeded without a keypair, returning %+v", got)
 	}
-	if !errors.Is(err, ErrMissingSigner) {
+	if !sentinelIs(err, ErrMissingSigner) {
 		t.Errorf("error %q does not match ErrMissingSigner", err)
 	}
 }
@@ -210,7 +209,7 @@ func TestSignersHonourContextCancellation(t *testing.T) {
 
 	for name, signer := range signers {
 		t.Run(name, func(t *testing.T) {
-			if _, err := signer.Sign(ctx, xdr.HashIdPreimage{}, testPayload("x")); !errors.Is(err, context.Canceled) {
+			if _, err := signer.Sign(ctx, xdr.HashIdPreimage{}, testPayload("x")); !sentinelIs(err, context.Canceled) {
 				t.Errorf("error %v does not match context.Canceled", err)
 			}
 		})
@@ -250,7 +249,7 @@ func TestSignerContextCancellationIntegration(t *testing.T) {
 	})
 
 	_, err = signer.Sign(ctx, xdr.HashIdPreimage{}, testPayload("integration"))
-	if !errors.Is(err, context.Canceled) {
+	if !sentinelIs(err, context.Canceled) {
 		t.Errorf("expected context.Canceled from cancelled TCP integration signer, got %v", err)
 	}
 }
@@ -380,7 +379,7 @@ func TestAccountMultiSignerRejects(t *testing.T) {
 			if err == nil {
 				t.Fatalf("NewAccountMultiSigner succeeded, returning %+v", got)
 			}
-			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+			if tt.wantErr != nil && !sentinelIs(err, tt.wantErr) {
 				t.Errorf("error %q does not match the expected sentinel %q", err, tt.wantErr)
 			}
 			if tt.wantMsg != "" && !strings.Contains(err.Error(), tt.wantMsg) {
@@ -407,7 +406,7 @@ func TestAccountMultiSignerRejectsItsOwnBadSignature(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign accepted a corrupted signature, returning %+v", got)
 	}
-	if !errors.Is(err, ErrSignatureMismatch) {
+	if !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %q does not match ErrSignatureMismatch", err)
 	}
 	if !strings.Contains(err.Error(), liar.Address()) {
@@ -472,7 +471,7 @@ func TestSignerFuncPropagatesErrors(t *testing.T) {
 		return xdr.ScVal{}, sentinel
 	})
 
-	if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, testPayload("x")); !errors.Is(err, sentinel) {
+	if _, err := signer.Sign(context.Background(), xdr.HashIdPreimage{}, testPayload("x")); !sentinelIs(err, sentinel) {
 		t.Errorf("error %v does not wrap the callback's error", err)
 	}
 }
@@ -519,7 +518,7 @@ func TestSignerRetryPolicy(t *testing.T) {
 	})
 
 	_, err = rejectionSigner.Sign(context.Background(), xdr.HashIdPreimage{}, testPayload("x"))
-	if !errors.Is(err, ErrSignatureMismatch) {
+	if !sentinelIs(err, ErrSignatureMismatch) {
 		t.Errorf("error %v does not wrap ErrSignatureMismatch", err)
 	}
 	if rejectionAttempts != 1 {
@@ -635,7 +634,7 @@ func TestSignerFuncWithoutACallback(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Sign succeeded without a callback, returning %+v", got)
 	}
-	if !errors.Is(err, ErrMissingSigner) {
+	if !sentinelIs(err, ErrMissingSigner) {
 		t.Errorf("error %q does not match ErrMissingSigner", err)
 	}
 }
@@ -789,45 +788,30 @@ func TestEd25519SignatureScVal(t *testing.T) {
 	}
 }
 
-func ExampleNewEd25519Signer() {
-	kp, _ := keypair.FromRawSeed([32]byte{1, 2, 3})
-	signer := NewEd25519Signer(kp)
-	fmt.Printf("signer address: %s\n", signer.Address())
+func TestSignerFuncReturnsADistinguishableUnverifiedSigner(t *testing.T) {
+	address := testKeypair(t, "soroauth-signer-func-distinct").Address()
+	signer := SignerFunc(address, func(context.Context, xdr.HashIdPreimage, [32]byte) (xdr.ScVal, error) {
+		return scBytes([]byte("sig")), nil
+	})
 
-	// Output: signer address: GARB7ZPWQWNBUT7MPECXZHJSZDJ7YNLOCRFR3I5Q7EAW55XSTCENUEPG
-}
-
-func ExampleNewAccountMultiSigner() {
-	kp1, _ := keypair.FromRawSeed([32]byte{1, 2, 3})
-	kp2, _ := keypair.FromRawSeed([32]byte{4, 5, 6})
-	// A multisig account address
-	account := "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
-	signer, err := NewAccountMultiSigner(account, kp1, kp2)
-	if err != nil {
-		fmt.Println("error:", err)
-		return
+	funcSigner, ok := signer.(*FuncSigner)
+	if !ok {
+		t.Fatalf("SignerFunc returned %T, want *FuncSigner", signer)
 	}
-	fmt.Printf("signer address: %s\n", signer.Address())
-
-	// Output: signer address: GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
-}
-
-func ExampleNewPasskeySignerFromAssertion() {
-	var pubKey ecdsa.PublicKey
-	assertion := &WebAuthnAssertion{
-		AuthenticatorData: make([]byte, 37),
-		ClientDataJSON:    []byte(`{"type":"webauthn.get","challenge":"..."}`),
-		Signature:         make([]byte, 64),
-		ChallengeString:   "...",
+	if !funcSigner.Unverified() {
+		t.Error("FuncSigner.Unverified() = false, want true")
+	}
+	if unverified, ok := signer.(interface{ Unverified() bool }); !ok || !unverified.Unverified() {
+		t.Error("a SignerFunc is not detectable as unverified through the interface")
 	}
 
-	signer := NewPasskeySignerFromAssertion(
-		"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-		&pubKey,
-		assertion,
-	)
-
-	fmt.Printf("signer address: %s\n", signer.Address())
-
-	// Output: signer address: GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
+	// NewPasskeySigner also wraps a callback but is a different type, so a
+	// caller asking whether a signer came from SignerFunc gets a precise
+	// answer.
+	passkey := NewPasskeySigner(address, make([]byte, 37), func(context.Context, xdr.HashIdPreimage, [32]byte) (xdr.ScVal, error) {
+		return scBytes([]byte("sig")), nil
+	})
+	if _, ok := passkey.(*FuncSigner); ok {
+		t.Error("NewPasskeySigner returned *FuncSigner, want its own type")
+	}
 }

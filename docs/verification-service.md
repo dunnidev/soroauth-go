@@ -8,6 +8,29 @@ as `soroauth verify --json`. `/risk` returns the structural analyzer's findings
 with their stable identifiers and severities, so a reviewer with an entry and a
 browser can see what the analyzer sees without linking Go.
 
+## Batch verification
+
+`POST /verify/batch` takes many entries and answers with one result per entry,
+in the order submitted:
+
+```json
+{ "network": "testnet", "entries": [{ "entry": "<base64>" }] }
+```
+
+```json
+{ "results": [{ "index": 0, "verdict": "verified", "report": {} }] }
+```
+
+`verdict` is `verified`, `unsigned`, `invalid`, `cannot_check` or `error` (the
+entry could not be evaluated; `error` says why, and the other entries are
+unaffected). For a multi-node entry the worst node decides: `invalid`, then
+`cannot_check`, then `unsigned`. Items are authorization entries, not envelopes,
+and each may carry `valid_until_ledger`.
+
+A batch holds at most 100 entries (`MAX_BATCH_ENTRIES`); a larger one is a 413.
+It also has to fit `MAX_BODY_BYTES`, and it counts as one request against the
+rate and concurrency limits.
+
 ## The contract
 
 The HTTP surface — every endpoint, status code, error shape and the exact JSON
@@ -80,6 +103,7 @@ falling back silently.
 | `WRITE_TIMEOUT`           | `10s`             | Response write deadline.                                                                                                                                                                |
 | `IDLE_TIMEOUT`            | `120s`            | Keep-alive idle timeout.                                                                                                                                                                |
 | `MAX_BODY_BYTES`          | `1048576` (1 MiB) | Request body cap. An entry that decodes within the library's own depth limit fits well under it.                                                                                        |
+| `MAX_BATCH_ENTRIES`       | `100`             | Entries one `/verify/batch` request may carry. A larger batch is refused with `413`.                                                                                                    |
 | `MAX_CONCURRENT_REQUESTS` | `64`              | In-flight `/verify` handlers. A request over the bound is refused with `503` and `Retry-After`, never queued.                                                                           |
 | `RATE_LIMIT_PER_SECOND`   | `50`              | Sustained requests per second per caller. A request over the rate is refused with `429` and `Retry-After` before its body is read.                                                      |
 | `RATE_LIMIT_BURST`        | `100`             | Per-caller bucket depth: back-to-back requests allowed after an idle period. Must be at least `RATE_LIMIT_PER_SECOND`.                                                                  |
@@ -88,6 +112,25 @@ falling back silently.
 The graceful-shutdown deadline is fixed at 10s and is not configurable; a signal
 drains the API before the metrics listener, so a final scrape still describes a
 live process.
+
+## Limits against hostile clients
+
+| Variable               | Default   | Bound                                                                             |
+| ---------------------- | --------- | --------------------------------------------------------------------------------- |
+| `READ_HEADER_TIMEOUT`  | `5s`      | A client that dribbles headers is disconnected.                                   |
+| `BODY_READ_TIMEOUT`    | `2s`      | A body that has not fully arrived gets 408 and the connection is closed.          |
+| `READ_TIMEOUT`         | `5s`      | Whole request, headers and body.                                                  |
+| `WRITE_TIMEOUT`        | `10s`     | Writing the response.                                                             |
+| `IDLE_TIMEOUT`         | `120s`    | An idle keep-alive connection is closed.                                          |
+| `MAX_HEADER_BYTES`     | `16384`   | Request line and headers (net/http adds 4096 bytes of slack); over it gets 431.   |
+| `MAX_BODY_BYTES`       | `1048576` | A larger declared length gets 413 unread; a chunked body is cut off at the limit. |
+| `READY_CHECK_INTERVAL` | `10s`     | How long `/readyz` reuses its self-verification result.                           |
+
+Zero and negative values are refused at startup, since `net/http` reads a zero
+timeout as no timeout. An upload holds a concurrency slot, so an authenticated
+caller that opens `MAX_CONCURRENT_REQUESTS` slow uploads can still cause 503s
+for up to `BODY_READ_TIMEOUT` at a time. There is no cap on open connections:
+put one in front of a directly exposed service.
 
 ## Threat model
 
@@ -140,6 +183,9 @@ as "public internet, unexamined". What is now safe and what is still not:
   (`/proc/<pid>/environ`, `docker inspect`). Treat `AUTH_TOKEN` with the care
   any process environment deserves.
 
+`/readyz` is the readiness check, described in the
+[operator runbook](verification-service-runbook.md#probes).
+
 There is no authentication on `/healthz`, so a load balancer's check needs no
 token. It reports liveness and the version only: the stamped service `version`,
 the soroauth `library_version` linked into the binary and the build `commit`,
@@ -171,9 +217,9 @@ Prometheus. A test walks every gathered series and asserts each label name and
 value is in the set the code declares.
 
 - `method`: the standard methods; anything else is `other`.
-- `route`: `/verify`, `/risk`, `/healthz`, or `unmatched` — the path is logged
-  as the matched route template, so an arbitrary path cannot become a label or a
-  log-injection vector.
+- `route`: `/verify`, `/risk`, `/healthz`, `/readyz`, or `unmatched` — the path
+  is logged as the matched route template, so an arbitrary path cannot become a
+  label or a log-injection vector.
 - `status`: `200`, `400`, `401`, `404`, `405`, `413`, `429`, `500`, `503`;
   anything else is `other`.
 - `credential_type`: `source_account`, `address`, `address_v2`,
